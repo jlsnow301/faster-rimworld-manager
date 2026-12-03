@@ -8,3 +8,5 @@ The Bash `rg` command was unavailable while scanning the cached macro crate; the
 The initial shell snapshot edit targeted the wrong anchors and left the import callback unparsable. The anchored correction restores the callback and places the export status in the export handler.
 The first integrated Clippy run found pinned GPUI and quick-xml API mismatches. Use the `0.12.0` component source for GPUI API signatures; quick-xml `0.42` with `Reader::from_str` supplies string events, not byte events.
 A later integration check found that GPUI `on_drag` requires a rendered entity of the same type as the drop payload, and `FocusHandle::focus` takes both the window and app context. Quick-xml CDATA events from the string reader also already contain text.
+The recorded `.github/workflows/ci.yml` path was stale while scoping the port pilot. The active workflow is `.github/workflows/ci_suite.yml`; read `package.json` for its Rust gates.
+The port-skill move check incorrectly required shared skills to resolve from `.agents/skills`; OMP selected `.claude/skills/gpui-kit`. Check the shared files in place and assert native discovery only for the moved skills.
