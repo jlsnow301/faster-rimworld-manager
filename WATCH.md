@@ -1,0 +1,7 @@
+`cargo check` fails in `gpui-pre-macros 0.3.15` on stable Rust 1.98.1 with E0658 because `derive_inspector_reflection.rs` calls unstable `str::trim_prefix` (`trim_prefix_suffix`, issue #142312). `cargo fmt --check` passes. This conflicts with GPUI Kit's installation guide, which says Rust 1.92 or later; verify the dependency release or documented toolchain requirement before treating this as an app-code error.
+The first Windows `WM_SETTINGCHANGE` broadcast attempt failed because of PowerShell argument quoting; the corrected broadcast was sent. The Deno directory and user PATH entry were removed, and Node matched the official latest LTS.
+The first PowerShell profile setup command failed because of shell quoting; the corrected command added the Vite+ `env.ps1` source line to the Windows PowerShell profile.
+The first post-install verification command failed at Bash parsing due to nested quoting; rerunning it with a simpler command verified `vp v1.9.0`, system-first Node/pnpm resolution, and a passing `vp env doctor`.
+The first workflow rename edit inserted its `MV` operation as a YAML line; it was removed and the workflow was then moved to `ci.yml`.
+A stale `.prettierignore` removal attempt found the file already absent; Oxfmt uses the repository ignore rules and formats all supported files.
+The Bash `rg` command was unavailable while scanning the cached macro crate; the repository search tool confirmed there is only one `trim_prefix` call.

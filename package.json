@@ -1,0 +1,15 @@
+{
+  "name": "faster-rimworld-manager",
+  "private": true,
+  "scripts": {
+    "ci:suite": "cargo check --locked --all-targets --all-features && cargo clippy --all-targets --all-features --locked -- -D warnings && cargo test --all-targets --all-features --locked",
+    "fmt": "oxfmt",
+    "fmt:check": "oxfmt --check",
+    "prepare": "husky"
+  },
+  "devDependencies": {
+    "husky": "^9.1.7",
+    "oxfmt": "^0.81.0"
+  },
+  "packageManager": "pnpm@12.25.1"
+}
