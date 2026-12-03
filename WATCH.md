@@ -5,3 +5,6 @@ The first post-install verification command failed at Bash parsing due to nested
 The first workflow rename edit inserted its `MV` operation as a YAML line; it was removed and the workflow was then moved to `ci.yml`.
 A stale `.prettierignore` removal attempt found the file already absent; Oxfmt uses the repository ignore rules and formats all supported files.
 The Bash `rg` command was unavailable while scanning the cached macro crate; the repository search tool confirmed there is only one `trim_prefix` call.
+The initial shell snapshot edit targeted the wrong anchors and left the import callback unparsable. The anchored correction restores the callback and places the export status in the export handler.
+The first integrated Clippy run found pinned GPUI and quick-xml API mismatches. Use the `0.12.0` component source for GPUI API signatures; quick-xml `0.42` with `Reader::from_str` supplies string events, not byte events.
+A later integration check found that GPUI `on_drag` requires a rendered entity of the same type as the drop payload, and `FocusHandle::focus` takes both the window and app context. Quick-xml CDATA events from the string reader also already contain text.
