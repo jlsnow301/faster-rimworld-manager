@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-pub(crate) use super::updates::check_outdated_mods;
+pub(crate) use super::updates::{check_outdated_mods, check_workshop_mod};
 use super::{api_key, model::SteamModPreview, preview};
 
 pub(crate) async fn fetch_steam_mod_details(

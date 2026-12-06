@@ -1,3 +1,4 @@
+mod collections;
 mod files;
 mod settings;
 mod workshop;
@@ -6,7 +7,7 @@ use std::{future::Future, path::PathBuf, sync::Arc};
 
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Sizable,
+    ActiveTheme, Disableable, IconName, Sizable, ThemeMode,
     button::{Button, ButtonVariants},
 };
 use gpui_kit::prelude::FluentBuilder;
@@ -15,6 +16,7 @@ use gpui_kit::*;
 use crate::backend::{mod_lists::model::ConfigRevision, paths::model::PathSettings};
 
 use crate::workspace::{Workspace, WorkspaceEvent};
+use collections::Collections;
 use settings::Settings;
 use workshop::Workshop;
 
@@ -51,6 +53,12 @@ enum Page {
     Mods,
     Settings,
     Workshop,
+    Collections,
+}
+
+enum FileActivity {
+    LibraryLoad,
+    Other,
 }
 
 type JobResult<T> = Result<T, String>;
@@ -68,6 +76,7 @@ pub(crate) struct Shell {
     focus: FocusHandle,
     settings: Settings,
     workshop: Workshop,
+    collections: Collections,
     runtime: tokio::runtime::Handle,
     config_dir: Option<PathBuf>,
     paths: PathSettings,
@@ -81,8 +90,9 @@ pub(crate) struct Shell {
     saved: Option<files::Snapshot>,
     has_workshop: bool,
     official_content: Vec<&'static str>,
-    file_busy: bool,
+    file_activity: Option<FileActivity>,
     _workspace_events: Subscription,
+    _collection_input_events: Subscription,
 }
 
 impl Shell {
@@ -102,14 +112,36 @@ impl Shell {
         let workspace = cx.new(|cx| Workspace::new(window, cx));
         let settings = Settings::new(window, cx);
         let workshop = Workshop::new(window, cx);
-        let workspace_events = cx.subscribe(&workspace, |this, _, event, cx| match event {
-            WorkspaceEvent::ActiveChanged => cx.notify(),
-            WorkspaceEvent::Selected(id) => this.fetch_preview(id.as_deref(), cx),
-        });
+        let collections = Collections::new(window, cx);
+        let workspace_events =
+            cx.subscribe_in(
+                &workspace,
+                window,
+                |this, _, event, window, cx| match event {
+                    WorkspaceEvent::ActiveChanged => {
+                        this.refresh_collection_comparison(cx);
+                        cx.notify();
+                    }
+                    WorkspaceEvent::Selected(id) => this.fetch_preview(id.as_deref(), cx),
+                    WorkspaceEvent::Unsubscribe(url) => {
+                        if !this.list_busy() {
+                            this.open_unsubscribe_page(url, cx);
+                        }
+                    }
+                    WorkspaceEvent::DeleteMod {
+                        path,
+                        unsubscribe_url,
+                    } => {
+                        this.confirm_mod_removal(path, unsubscribe_url.as_deref(), window, cx);
+                    }
+                    WorkspaceEvent::CheckModUpdate(path) => this.check_mod_update(path, cx),
+                },
+            );
+        let collection_input_events = collections.subscribe_input(window, cx);
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             weak.update(cx, |this, cx| {
-                if this.file_busy || this.settings.database_busy.is_some() {
+                if this.list_busy() {
                     return false;
                 }
                 if !this.is_dirty(cx) {
@@ -125,6 +157,7 @@ impl Shell {
             focus: cx.focus_handle(),
             settings,
             workshop,
+            collections,
             runtime,
             config_dir: dirs::config_dir()
                 .map(|directory| directory.join("faster-rimworld-manager")),
@@ -139,10 +172,12 @@ impl Shell {
             saved: None,
             has_workshop: false,
             official_content: Vec::new(),
-            file_busy: false,
+            file_activity: None,
             _workspace_events: workspace_events,
+            _collection_input_events: collection_input_events,
         };
         window.focus(&shell.focus, cx);
+        shell.load_collection_follows(cx);
         shell.load_paths(window, cx);
         shell
     }
@@ -170,13 +205,21 @@ impl Shell {
     }
 
     fn list_busy(&self) -> bool {
-        self.file_busy || self.settings.database_busy.is_some()
+        self.file_activity.is_some() || self.settings.database_busy.is_some()
     }
 
-    fn set_file_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
-        self.file_busy = busy;
-        self.workspace
-            .update(cx, |workspace, cx| workspace.set_editing_enabled(!busy, cx));
+    fn set_file_activity(&mut self, activity: Option<FileActivity>, cx: &mut Context<Self>) {
+        let library_loading = matches!(activity, Some(FileActivity::LibraryLoad));
+        let loading_changed =
+            library_loading != matches!(self.file_activity, Some(FileActivity::LibraryLoad));
+        let editing_enabled = activity.is_none();
+        self.file_activity = activity;
+        self.workspace.update(cx, |workspace, cx| {
+            if loading_changed {
+                workspace.set_library_loading(library_loading, cx);
+            }
+            workspace.set_editing_enabled(editing_enabled, cx);
+        });
         cx.notify();
     }
 
@@ -214,7 +257,7 @@ impl Shell {
         cx: &mut Context<Self>,
         action: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        self.set_file_busy(true, cx);
+        self.set_file_activity(Some(FileActivity::Other), cx);
         let answer = window.prompt(
             PromptLevel::Warning,
             title,
@@ -225,7 +268,7 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             let confirmed = answer.await.is_ok_and(|index| index == 1);
             let _ = this.update_in(cx, |this, window, cx| {
-                this.set_file_busy(false, cx);
+                this.set_file_activity(None, cx);
                 if confirmed {
                     action(this, window, cx);
                 }
@@ -254,6 +297,11 @@ impl Shell {
         let busy = self.list_busy();
         let settings = self.page == Page::Settings;
         let has_list = self.workspace.read(cx).active_ids().is_some();
+        let (theme_mode, theme_icon, theme_label) = if cx.theme().is_dark() {
+            (ThemeMode::Light, IconName::Sun, "Switch to light mode")
+        } else {
+            (ThemeMode::Dark, IconName::Moon, "Switch to dark mode")
+        };
         div()
             .flex()
             .items_center()
@@ -326,6 +374,15 @@ impl Shell {
                             .outline()
                             .label(if settings { "Back to mods" } else { "Settings" })
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx))),
+                    )
+                    .child(
+                        Button::new("toggle-theme")
+                            .small()
+                            .ghost()
+                            .icon(theme_icon)
+                            .accessibility_label(theme_label)
+                            .tooltip(theme_label)
+                            .on_click(move |_, _, cx| crate::set_theme(theme_mode, cx)),
                     ),
             )
     }
@@ -347,6 +404,8 @@ impl Shell {
             .active_ids()
             .is_some_and(|ids| ids.len() >= 2);
         let version = format!("Game version {}", self.game_version());
+        let collection_changes = self.collections.pending_change_count();
+        let workshop_updates = self.workshop.available_update_count();
         div()
             .flex()
             .flex_col()
@@ -393,10 +452,25 @@ impl Shell {
                                     })),
                             )
                             .child(
+                                Button::new("workshop-collections")
+                                    .small()
+                                    .outline()
+                                    .label("Collections")
+                                    .when(collection_changes > 0, |button| {
+                                        button.icon(IconName::Info)
+                                    })
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.open_collections(cx)),
+                                    ),
+                            )
+                            .child(
                                 Button::new("workshop-updates")
                                     .small()
                                     .outline()
-                                    .label(self.workshop.check_label())
+                                    .label("Updates")
+                                    .when(workshop_updates > 0, |button| {
+                                        button.icon(IconName::Info)
+                                    })
                                     .when_some(self.workshop.check_summary.clone(), Button::tooltip)
                                     .disabled(busy || !self.has_workshop || self.workshop.checking)
                                     .on_click(
@@ -426,6 +500,7 @@ impl Render for Shell {
             Page::Mods => self.render_mods(dirty, cx).into_any_element(),
             Page::Settings => self.render_settings(cx).into_any_element(),
             Page::Workshop => self.render_workshop(cx).into_any_element(),
+            Page::Collections => self.render_collections(cx).into_any_element(),
         };
         div()
             .key_context(CONTEXT)

@@ -20,6 +20,34 @@ pub(crate) async fn check_outdated_mods(
     check_outdated_mods_from_endpoint(settings, PUBLISHED_FILE_DETAILS_URL).await
 }
 
+pub(crate) async fn check_workshop_mod(
+    workshop_path: &str,
+    entry: &InstalledMod,
+) -> Result<Option<OutdatedWorkshopMod>, String> {
+    check_workshop_mod_from_endpoint(workshop_path, entry, PUBLISHED_FILE_DETAILS_URL).await
+}
+
+async fn check_workshop_mod_from_endpoint(
+    workshop_path: &str,
+    entry: &InstalledMod,
+    endpoint: &str,
+) -> Result<Option<OutdatedWorkshopMod>, String> {
+    let id = entry
+        .published_file_id
+        .as_deref()
+        .ok_or("This mod has no Steam Workshop ID.")?;
+    let local_times = read_local_workshop_update_times(workshop_path)?;
+    let &installed_time = local_times
+        .get(id)
+        .ok_or("Steam has no installed timestamp for this mod.")?;
+    let steam_times = fetch_published_file_updates(endpoint, &[id]).await?;
+    let mut result = compare_update_times([(entry, installed_time)], &steam_times, 0);
+    if result.checked_count == 0 {
+        return Err("Steam did not return an update timestamp for this mod.".into());
+    }
+    Ok(result.outdated_mods.pop())
+}
+
 async fn check_outdated_mods_from_endpoint(
     settings: &PathSettings,
     endpoint: &str,
@@ -130,8 +158,8 @@ async fn fetch_published_file_updates(
         .collect())
 }
 
-fn compare_update_times(
-    candidates: Vec<(&InstalledMod, u64)>,
+fn compare_update_times<'a>(
+    candidates: impl IntoIterator<Item = (&'a InstalledMod, u64)>,
     steam_times: &HashMap<String, u64>,
     mut skipped_count: usize,
 ) -> WorkshopUpdateCheckResult {
@@ -299,6 +327,15 @@ mod tests {
 
     #[tokio::test]
     async fn uses_the_installed_steam_revision_even_when_the_directory_is_newer() {
+        verify_installed_revision(false).await;
+    }
+
+    #[tokio::test]
+    async fn checks_only_the_requested_workshop_item() {
+        verify_installed_revision(true).await;
+    }
+
+    async fn verify_installed_revision(scoped: bool) {
         use std::time::{SystemTime, UNIX_EPOCH};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
@@ -317,9 +354,14 @@ mod tests {
             "<ModMetaData><name>Workshop Mod</name><packageId>sample.workshop.mod</packageId><description>Sample</description></ModMetaData>",
         )
         .expect("sample About.xml should be written");
+        if scoped {
+            let other = workshop_path.join("222/About");
+            fs::create_dir_all(&other).unwrap();
+            fs::write(other.join("About.xml"), "<ModMetaData><name>Other Mod</name><packageId>sample.other.mod</packageId></ModMetaData>").unwrap();
+        }
         fs::write(
             steam_root.join("steamapps/workshop/appworkshop_294100.acf"),
-            r#""AppWorkshop" { "WorkshopItemDetails" { "111" { "timeupdated" "100" } } }"#,
+            r#""AppWorkshop" { "WorkshopItemDetails" { "111" { "timeupdated" "100" } "222" { "timeupdated" "100" } } }"#,
         )
         .expect("sample Workshop metadata should be written");
         let settings = PathSettings {
@@ -363,6 +405,8 @@ mod tests {
             }
             let request = String::from_utf8(request).expect("request should be UTF-8");
             assert!(request.contains("publishedfileids%5B0%5D=111"));
+            assert!(request.contains("itemcount=1"));
+            assert!(!request.contains("publishedfileids%5B1%5D"));
             let body = r#"{"response":{"publishedfiledetails":[{"publishedfileid":"111","result":1,"time_updated":200}]}}"#;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -374,15 +418,27 @@ mod tests {
                 .expect("response should write");
         });
 
-        let result =
-            check_outdated_mods_from_endpoint(&settings, &format!("http://{address}/details"))
+        let endpoint = format!("http://{address}/details");
+        let update = if scoped {
+            let mods = collect_workshop_mods(&settings).unwrap();
+            let entry = mods
+                .iter()
+                .find(|entry| entry.published_file_id.as_deref() == Some("111"))
+                .unwrap();
+            check_workshop_mod_from_endpoint(&settings.workshop_path, entry, &endpoint)
                 .await
-                .expect("update check should succeed");
-
-        assert_eq!(result.checked_count, 1);
-        assert_eq!(result.skipped_count, 0);
-        assert_eq!(result.outdated_mods[0].installed_time_updated, 100);
-        assert_eq!(result.outdated_mods[0].steam_time_updated, 200);
+                .unwrap()
+                .unwrap()
+        } else {
+            let mut result = check_outdated_mods_from_endpoint(&settings, &endpoint)
+                .await
+                .unwrap();
+            assert_eq!(result.checked_count, 1);
+            assert_eq!(result.skipped_count, 0);
+            result.outdated_mods.pop().unwrap()
+        };
+        assert_eq!(update.installed_time_updated, 100);
+        assert_eq!(update.steam_time_updated, 200);
         server.await.expect("server should complete");
         fs::remove_dir_all(steam_root).expect("fixture directory should be removed");
     }

@@ -373,6 +373,7 @@ impl Shell {
                                                 div().flex_1().min_w_0().child(
                                                     Input::new(field)
                                                         .aria_label(PATH_FIELDS[ix])
+                                                        .cleanable(true)
                                                         .disabled(path_busy),
                                                 ),
                                             )

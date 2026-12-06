@@ -9,6 +9,7 @@ description: Medium, dispatch-only coordinator for legacy-to-GPUI ports; routes 
 
 - Read root [`PORTING-TRIAL.md`](../../../PORTING-TRIAL.md) and repository/task acceptance criteria.
 - Gather app paths, behavior evidence, available role skills and worker capacity. Do not ask for facts discoverable in the repo.
+- Resolve gate commands and paths from the active workflow and repo scripts. Resolve role skill paths from skill discovery; do not assume a directory.
 
 ## Routing and boundaries
 
@@ -24,7 +25,7 @@ Keep a concise ledger: goal/acceptance criteria; slice ID, owner, status, depend
 
 Each slice allows at most **3 implementation submissions total** and **60 elapsed minutes**, including replans/checks; no resets on reassignment or splitting. The third submission still receives checks and review; **no fourth**. After two failed reviews, escalate model/capability or replan. Any budget extension needs explicit supervisor approval. Audit each 5 terminal slices (blocked included) and once early after the supervised pilot.
 
-Run relevant gates: `cargo fmt --check`, Clippy with warnings denied, and `cargo test`; verify the same behavior scenarios on real legacy and GPUI apps. Record exact outcomes; never claim an unrun check. Every role is permitted to add a brief `WATCH.md` beside affected files; require an entry for unexpected procedure failures.
+Run the active repository gates and verify the same behavior scenarios on real legacy and GPUI apps. Before dispatching a desktop parity run, use the pilot's pre-dispatch check: demonstrate that the probe observes the intended result and that inherited host state cannot affect it. Record invalid probes separately from parity failures. Record exact outcomes; never claim an unrun check. Every role is permitted to add a brief `WATCH.md` beside affected files; require an entry for unexpected procedure failures.
 
 ## Outputs and done
 

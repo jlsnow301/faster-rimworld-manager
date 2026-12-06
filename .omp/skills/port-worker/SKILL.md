@@ -17,6 +17,8 @@ Require source behavior/location, target area, scope, and acceptance scenarios. 
 
 ## Work and evidence
 
+Before editing, verify unfamiliar dependency signatures and event types against the source for the versions pinned in `Cargo.lock`. Use a `.ps1` file when PowerShell would otherwise be embedded in another interpreter.
+
 Translate acceptance criteria into legacy input/action → observable outcome scenarios, including failure and async-order cases. Implement the smallest complete change, including affected callers/assertions. Iterate `cargo check` on the smallest applicable target after structural changes; fix root causes and record command/result. Compilation alone does not establish parity.
 
 Run or hand off `cargo fmt --all -- --check`, Clippy with warnings denied, scoped `cargo test`, and the same behavior scenarios on the real legacy and GPUI apps. No mocks/source-text checks substitute for app behavior. Report every result truthfully, including gates not run and why.

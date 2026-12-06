@@ -3,19 +3,24 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::base::{Link, StyledExt};
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
+use gpui_kit::component::dialog::{DialogDescription, DialogFooter};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::scroll::{ScrollableElement, Scrollbar, ScrollbarMode};
+use gpui_kit::component::skeleton::Skeleton;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    Disableable as _, IconName, Selectable as _, Sizable as _, VirtualListScrollHandle, h_flex,
+    Icon, IconName, Selectable as _, Sizable as _, VirtualListScrollHandle, WindowExt as _, h_flex,
     v_flex, v_virtual_list,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::backend::mods::model::InstalledMod;
+use crate::backend::mods::model::{InstalledMod, normalized_package_id};
 use crate::backend::steam::model::{OutdatedWorkshopMod, SteamModPreview};
 
 const CORE_PACKAGE_ID: &str = "ludeon.rimworld";
@@ -25,6 +30,12 @@ const KEY_CONTEXT: &str = "Workspace";
 pub(crate) enum WorkspaceEvent {
     ActiveChanged,
     Selected(Option<String>),
+    Unsubscribe(String),
+    DeleteMod {
+        path: String,
+        unsubscribe_url: Option<String>,
+    },
+    CheckModUpdate(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -119,14 +130,16 @@ pub(crate) struct Workspace {
     active_list: ListState,
     inactive_list: ListState,
     selected_package_id: Option<String>,
+    details_focus: FocusHandle,
     game_version: String,
     diagnostics: HashMap<String, ModDiagnostics>,
     diagnostic_counts: (usize, usize),
     steam_preview: Option<SteamModPreview>,
     steam_preview_image: Option<Arc<gpui_kit::Image>>,
     steam_preview_message: String,
-    outdated: HashSet<String>,
+    outdated: HashMap<String, SharedString>,
     editing_enabled: bool,
+    library_loading: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -165,14 +178,16 @@ impl Workspace {
             active_list: ListState::new(active_search, active_focus),
             inactive_list: ListState::new(inactive_search, inactive_focus),
             selected_package_id: None,
+            details_focus: cx.focus_handle(),
             game_version: String::new(),
             diagnostics: HashMap::new(),
             diagnostic_counts: (0, 0),
             steam_preview_image: None,
             steam_preview: None,
             steam_preview_message: String::new(),
-            outdated: HashSet::new(),
+            outdated: HashMap::new(),
             editing_enabled: true,
+            library_loading: false,
             _subscriptions: vec![inactive_subscription, active_subscription],
         }
     }
@@ -232,6 +247,38 @@ impl Workspace {
         self.active.as_deref()
     }
 
+    pub(crate) fn installed_mods(&self) -> &[InstalledMod] {
+        &self.mods
+    }
+
+    pub(crate) fn installed_at(&self, path: &str) -> Option<&InstalledMod> {
+        self.mods.iter().find(|entry| entry.path == path)
+    }
+
+    pub(crate) fn remove_uninstalled_from_draft(
+        &mut self,
+        package_id: &str,
+        installed: &[InstalledMod],
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = normalized_package_id(package_id);
+        if installed
+            .iter()
+            .any(|entry| has_normalized_id(&entry.package_id, &normalized))
+        {
+            return;
+        }
+        if let Some(active) = &mut self.active {
+            let previous_len = active.len();
+            active.retain(|id| !has_normalized_id(id, &normalized));
+            if active.len() != previous_len {
+                self.refresh_after_list_change();
+                cx.emit(WorkspaceEvent::ActiveChanged);
+                cx.notify();
+            }
+        }
+    }
+
     pub(crate) fn set_active_ids(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
         if self.active.as_ref() == Some(&ids) {
             return;
@@ -247,6 +294,11 @@ impl Workspace {
             return;
         }
         self.editing_enabled = enabled;
+        cx.notify();
+    }
+
+    pub(crate) fn set_library_loading(&mut self, loading: bool, cx: &mut Context<Self>) {
+        self.library_loading = loading;
         cx.notify();
     }
 
@@ -279,8 +331,10 @@ impl Workspace {
     ) {
         self.outdated.clear();
         for item in outdated {
-            self.outdated
-                .insert(normalized_package_id(&item.package_id));
+            self.outdated.insert(
+                normalized_package_id(&item.package_id),
+                workshop_update_details(item.steam_time_updated),
+            );
         }
         cx.notify();
     }
@@ -376,12 +430,14 @@ impl Workspace {
         side: ListSide,
         visible_index: usize,
         package_id: &str,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let list = match side {
             ListSide::Active => &mut self.active_list,
             ListSide::Inactive => &mut self.inactive_list,
         };
+        list.focus_handle.focus(window, cx);
         list.keyboard_index = Some(visible_index);
         self.select_mod(package_id, cx);
     }
@@ -418,99 +474,138 @@ impl Workspace {
         cx.notify();
     }
 
-    fn move_mod(&mut self, side: ListSide, index: usize, cx: &mut Context<Self>) {
-        if !self.editing_enabled || self.active.is_none() {
-            return;
-        }
-        match side {
-            ListSide::Inactive => {
-                let Some(package_id) = self.inactive.get(index).cloned() else {
-                    return;
-                };
-                self.inactive.remove(index);
-                self.active.as_mut().unwrap().push(package_id);
-            }
-            ListSide::Active => {
-                let Some(active) = self.active.as_mut() else {
-                    return;
-                };
-                let Some(package_id) = active.get(index) else {
-                    return;
-                };
-                if normalized_package_id(package_id) == CORE_PACKAGE_ID {
-                    return;
-                }
-                let package_id = active.remove(index);
-                self.inactive.push(package_id);
-            }
-        }
-        self.refresh_after_list_change();
-        cx.emit(WorkspaceEvent::ActiveChanged);
-        cx.notify();
+    fn can_edit_lists(&self) -> bool {
+        self.editing_enabled && self.active.is_some()
     }
 
-    fn drop_mod(&mut self, drag: &ModDrag, target: ListSide, cx: &mut Context<Self>) {
+    fn list_ids(&self, side: ListSide) -> &[String] {
+        match side {
+            ListSide::Active => self.active.as_deref().unwrap_or_default(),
+            ListSide::Inactive => &self.inactive,
+        }
+    }
+
+    fn move_mod(&mut self, side: ListSide, index: usize, cx: &mut Context<Self>) {
+        if !self.editing_enabled {
+            return;
+        }
         let Some(active) = self.active.as_mut() else {
             return;
         };
-        if !self.editing_enabled
-            || drag.side == target
-            || !move_between_lists(
-                active,
-                &mut self.inactive,
-                drag.side,
-                &drag.package_id,
-                drag.occurrence,
-            )
-        {
-            return;
+        if transfer_mod(active, &mut self.inactive, side, index) {
+            self.refresh_after_list_change();
+            cx.emit(WorkspaceEvent::ActiveChanged);
+            cx.notify();
         }
-        self.refresh_after_list_change();
-        cx.emit(WorkspaceEvent::ActiveChanged);
-        cx.notify();
     }
 
-    fn can_reorder(&self, side: ListSide, index: usize, target_index: usize) -> bool {
-        if !self.editing_enabled || self.active.is_none() {
-            return false;
+    fn drop_mod(
+        &mut self,
+        drag: &ModDrag,
+        target: ListSide,
+        insertion: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_edit_lists() {
+            return;
         }
-        let ids = match side {
-            ListSide::Active => self.active.as_deref().unwrap_or_default(),
-            ListSide::Inactive => self.inactive.as_slice(),
+        let Some(index) = drag.index_in(self.list_ids(drag.side)) else {
+            return;
         };
-        let (Some(_), Some(_)) = (ids.get(index), ids.get(target_index)) else {
-            return false;
-        };
-        side != ListSide::Active
-            || !ids[index.min(target_index)..=index.max(target_index)]
-                .iter()
-                .any(|id| normalized_package_id(id) == CORE_PACKAGE_ID)
+        if drag.side != target {
+            self.move_mod(drag.side, index, cx);
+        } else if let Some(insertion) = insertion {
+            self.reorder_mod(target, index, insertion, cx);
+        }
     }
 
     fn reorder_mod(
         &mut self,
         side: ListSide,
-        index: usize,
-        target_index: usize,
+        source: usize,
+        insertion: usize,
         cx: &mut Context<Self>,
-    ) {
-        if !self.can_reorder(side, index, target_index) {
-            return;
+    ) -> Option<usize> {
+        if !self.editing_enabled {
+            return None;
         }
-        let list = match side {
-            ListSide::Active => self.active.as_mut().unwrap(),
+        let active = self.active.as_mut()?;
+        let ids = match side {
+            ListSide::Active => active,
             ListSide::Inactive => &mut self.inactive,
         };
-        list.swap(index, target_index);
+        let list = match side {
+            ListSide::Active => &self.active_list,
+            ListSide::Inactive => &self.inactive_list,
+        };
+        let selected_source = list
+            .keyboard_index
+            .and_then(|index| list.visible.get(index))
+            .is_some_and(|item| {
+                item.index == source
+                    && Some(item.package_id.as_str()) == self.selected_package_id.as_deref()
+            });
+        let destination = move_within_list(ids, side, source, insertion)?;
         if side == ListSide::Active {
-            self.rebuild_diagnostics();
-            self.refresh_visible(ListSide::Active);
-            self.refresh_visible(ListSide::Inactive);
+            self.refresh_after_list_change();
             cx.emit(WorkspaceEvent::ActiveChanged);
         } else {
             self.refresh_visible(ListSide::Inactive);
         }
+        let list = match side {
+            ListSide::Active => &mut self.active_list,
+            ListSide::Inactive => &mut self.inactive_list,
+        };
+        let visible = list
+            .visible
+            .binary_search_by_key(&destination, |item| item.index)
+            .ok();
+        if selected_source {
+            list.keyboard_index = visible;
+        }
         cx.notify();
+        visible
+    }
+
+    fn reorder_selection(&mut self, side: ListSide, direction: isize, cx: &mut Context<Self>) {
+        let list = match side {
+            ListSide::Active => &self.active_list,
+            ListSide::Inactive => &self.inactive_list,
+        };
+        let Some(package_id) = self.selected_package_id.as_deref() else {
+            return;
+        };
+        let Some(index) = list
+            .keyboard_index
+            .filter(|&index| {
+                list.visible
+                    .get(index)
+                    .is_some_and(|item| item.package_id == package_id)
+            })
+            .or_else(|| {
+                list.visible
+                    .iter()
+                    .position(|item| item.package_id == package_id)
+            })
+        else {
+            return;
+        };
+        let Some(neighbor) = index
+            .checked_add_signed(direction)
+            .and_then(|index| list.visible.get(index))
+        else {
+            return;
+        };
+        let source = list.visible[index].index;
+        let insertion = neighbor.index + usize::from(direction > 0);
+        if let Some(index) = self.reorder_mod(side, source, insertion, cx) {
+            let list = match side {
+                ListSide::Active => &mut self.active_list,
+                ListSide::Inactive => &mut self.inactive_list,
+            };
+            list.keyboard_index = Some(index);
+            list.scroll.scroll_to_item(index, ScrollStrategy::Center);
+        }
     }
 
     fn toggle_list_filter(&mut self, side: ListSide, filter: FilterKind, cx: &mut Context<Self>) {
@@ -539,39 +634,21 @@ impl Workspace {
             .get(&normalized_id)
             .map(|index| &self.mods[*index]);
         let diagnostics = self.diagnostics.get(&normalized_id);
-        let outdated = self.outdated.contains(&normalized_id);
-        let package_id = visible.package_id.clone();
+        let update = self.outdated.get(&normalized_id).cloned();
+        let package_id = visible.package_id.as_str().into();
         let name = mod_data
-            .map(|mod_data| mod_data.name.clone())
-            .unwrap_or_else(|| package_id.clone());
-        let issues = diagnostics.map(format_issue_list).unwrap_or_default();
-        let issues = if outdated {
-            if issues.is_empty() {
-                "Steam update available.".to_string()
-            } else {
-                format!("{issues}. Steam update available.")
-            }
-        } else {
-            issues
-        };
+            .map_or(visible.package_id.as_str(), |mod_data| {
+                mod_data.name.as_str()
+            })
+            .into();
+        let errors = diagnostics.and_then(|state| format_issue_list(&state.errors));
+        let warnings = diagnostics.and_then(|state| format_issue_list(&state.warnings));
         let selected = self
             .selected_package_id
             .as_deref()
             .is_some_and(|selected| normalized_package_id(selected) == normalized_id);
-        let core = normalized_id == CORE_PACKAGE_ID;
-        let can_move =
-            self.editing_enabled && self.active.is_some() && !(side == ListSide::Active && core);
-        let move_up_index = visible_index
-            .checked_sub(1)
-            .and_then(|index| list.visible.get(index))
-            .map(|neighbor| neighbor.index)
-            .filter(|target| self.can_reorder(side, visible.index, *target));
-        let move_down_index = list
-            .visible
-            .get(visible_index + 1)
-            .map(|neighbor| neighbor.index)
-            .filter(|target| self.can_reorder(side, visible.index, *target));
-
+        let can_move = self.can_edit_lists()
+            && !(side == ListSide::Active && normalized_id == CORE_PACKAGE_ID);
         Some(RowData {
             package_id,
             identity: visible.identity.clone(),
@@ -582,14 +659,10 @@ impl Workspace {
             matches: visible.matches,
             selected,
             can_move,
-            can_move_up: move_up_index.is_some(),
-            can_move_down: move_down_index.is_some(),
-            move_up_index,
-            move_down_index,
-            has_errors: diagnostics.is_some_and(|state| !state.errors.is_empty()),
-            has_warnings: diagnostics.is_some_and(|state| !state.warnings.is_empty()),
-            outdated,
-            issues,
+            official_icon: official_content_icon(&normalized_id),
+            errors,
+            warnings,
+            update,
         })
     }
 
@@ -647,11 +720,89 @@ impl Workspace {
         cx.notify();
     }
 
+    fn open_mod_details(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mod_data) = self.selected_mod() else {
+            return;
+        };
+        let fields = [
+            (
+                "Package ID",
+                SharedString::from(mod_data.package_id.as_str()),
+            ),
+            ("Source", SharedString::from(mod_data.source.as_str())),
+            ("Install path", SharedString::from(mod_data.path.as_str())),
+            (
+                "Steam Workshop ID",
+                SharedString::from(
+                    mod_data
+                        .published_file_id
+                        .as_deref()
+                        .unwrap_or("Not available"),
+                ),
+            ),
+        ];
+        let description = if mod_data.description.is_empty() {
+            "No XML description available.".into()
+        } else {
+            SharedString::from(mod_data.description.as_str())
+        };
+        let diagnostics = self
+            .diagnostics
+            .get(&normalized_package_id(&mod_data.package_id))
+            .cloned();
+
+        self.details_focus.focus(window, cx);
+        window.open_dialog(cx, move |dialog, _, cx| {
+            dialog
+                .title("Mod details")
+                .close_button(false)
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(
+                            DialogDescription::new()
+                                .child("Information read from the installed mod."),
+                        )
+                        .children(
+                            fields
+                                .iter()
+                                .map(|(label, value)| detail_row(label, value.clone())),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .border_t_1()
+                                .border_color(cx.theme().border)
+                                .pt_3()
+                                .child(div().font_semibold().child("About this mod"))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .whitespace_normal()
+                                        .child(description.clone()),
+                                ),
+                        )
+                        .when_some(diagnostics.as_ref(), |body, issues| {
+                            body.child(render_diagnostics(issues, cx))
+                        }),
+                )
+                .footer(
+                    DialogFooter::new().child(
+                        Button::new("close-mod-details")
+                            .label("Close")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
+                )
+        });
+    }
+
     fn render_preview(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut panel = v_flex()
             .min_w_0()
             .min_h_0()
             .flex_1()
+            .self_start()
+            .h(relative(0.75))
             .gap_3()
             .rounded(cx.theme().radius)
             .border_1()
@@ -681,6 +832,7 @@ impl Workspace {
                         Button::new("clear-mod-preview")
                             .icon(IconName::WindowClose)
                             .accessibility_label("Close mod preview")
+                            .tooltip("Close mod preview")
                             .small()
                             .ghost()
                             .on_click(cx.listener(|this, _, _, cx| this.clear_selection(cx))),
@@ -688,17 +840,21 @@ impl Workspace {
                 });
             panel = panel.child(header);
             if let Some(selected_id) = selected_id {
-                panel = panel
-                    .child(detail_row("Package ID", selected_id.to_string()))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("This mod is not installed."),
-                    );
-                if let Some(diagnostics) = diagnostics_content {
-                    panel = panel.child(diagnostics);
-                }
+                panel = panel.child(
+                    v_flex()
+                        .min_h_0()
+                        .flex_1()
+                        .gap_3()
+                        .overflow_y_scrollbar()
+                        .child(detail_row("Package ID", selected_id.to_string()))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("This mod is not installed."),
+                        )
+                        .children(diagnostics_content),
+                );
             } else {
                 panel = panel.child(
                     div()
@@ -723,16 +879,9 @@ impl Workspace {
         let local_preview = PathBuf::from(&mod_data.path)
             .join("About")
             .join("Preview.png");
-        let selected_package_id = mod_data.package_id.clone();
+        let selected_package_id = &mod_data.package_id;
         let author = mod_data.author.clone();
         let version = mod_data.mod_version.clone();
-        let description = mod_data.description.clone();
-        let source = mod_data.source.clone();
-        let path = mod_data.path.clone();
-        let published_file_id = mod_data
-            .published_file_id
-            .clone()
-            .unwrap_or_else(|| "Not available".to_string());
         let preview_message = self.steam_preview_message.clone();
         let diagnostics_content =
             diagnostics.map(|diagnostics| render_diagnostics(diagnostics, cx));
@@ -790,12 +939,29 @@ impl Workspace {
                         .child(title.to_string()),
                 )
                 .child(
-                    Button::new("clear-mod-preview")
-                        .icon(IconName::WindowClose)
-                        .accessibility_label("Close mod preview")
-                        .small()
-                        .ghost()
-                        .on_click(cx.listener(|this, _, _, cx| this.clear_selection(cx))),
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new("open-mod-details")
+                                .icon(IconName::Info)
+                                .accessibility_label("Show on-disk details")
+                                .tooltip("Show on-disk details")
+                                .small()
+                                .ghost()
+                                .track_focus(&self.details_focus)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_mod_details(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("clear-mod-preview")
+                                .icon(IconName::WindowClose)
+                                .accessibility_label("Close mod preview")
+                                .tooltip("Close mod preview")
+                                .small()
+                                .ghost()
+                                .on_click(cx.listener(|this, _, _, cx| this.clear_selection(cx))),
+                        ),
                 ),
         );
 
@@ -828,16 +994,6 @@ impl Workspace {
                         .bg(cx.theme().background)
                         .child(preview_image_element),
                 )
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .text_sm()
-                        .child(detail_row("Package ID", selected_package_id))
-                        .child(detail_row("Source", source))
-                        .child(detail_row("Steam Workshop ID", published_file_id))
-                        .child(detail_row("Install path", path)),
-                )
-                .child(div().text_sm().child(description))
                 .when_some(workshop_urls, |element, (browser_url, steam_url)| {
                     element.child(
                         h_flex()
@@ -919,6 +1075,7 @@ impl Workspace {
         let search = list.search.clone();
         let focus_handle = list.focus_handle.clone();
         let visible_len = list.visible.len();
+        let show_loading = self.library_loading && ids.is_empty();
         let side_for_list = side;
         let virtual_list = v_virtual_list(
             entity.clone(),
@@ -933,15 +1090,12 @@ impl Workspace {
                         let Some(row) = view.row_data(side_for_list, visible_index) else {
                             return div().into_any_element();
                         };
-                        render_mod_row(&entity, side_for_list, row, cx)
+                        render_mod_row(&entity, side_for_list, row, view.can_edit_lists(), cx)
                     })
                     .collect()
             },
         )
-        .track_scroll(match side {
-            ListSide::Inactive => &self.inactive_list.scroll,
-            ListSide::Active => &self.active_list.scroll,
-        });
+        .track_scroll(&list.scroll);
 
         let severity_summary = match side {
             ListSide::Active if self.active.is_none() => "Active list not loaded".to_string(),
@@ -957,6 +1111,7 @@ impl Workspace {
             ids.len().to_string()
         };
         let focus_color = cx.theme().primary;
+        let can_edit = self.can_edit_lists();
 
         v_flex()
             .min_w_0()
@@ -967,11 +1122,12 @@ impl Workspace {
             .border_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().group_box)
-            .p_3()
+            .py_3()
             .child(
                 h_flex()
                     .justify_between()
                     .gap_2()
+                    .px_3()
                     .child(div().font_semibold().child(title))
                     .child(
                         div()
@@ -983,6 +1139,7 @@ impl Workspace {
             .child(
                 div()
                     .h_4()
+                    .px_3()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(severity_summary),
@@ -991,6 +1148,7 @@ impl Workspace {
                 h_flex()
                     .min_w_0()
                     .gap_1()
+                    .px_3()
                     .child(Input::new(&search).small())
                     .child(
                         Button::new(match side {
@@ -999,6 +1157,11 @@ impl Workspace {
                         })
                         .icon(if dim { IconName::Eye } else { IconName::EyeOff })
                         .accessibility_label(format!("Dim unmatched {title}"))
+                        .tooltip(if dim {
+                            "Show unmatched mods at full brightness"
+                        } else {
+                            "Dim unmatched mods"
+                        })
                         .selected(dim)
                         .small()
                         .ghost()
@@ -1013,6 +1176,11 @@ impl Workspace {
                         })
                         .icon(IconName::TriangleAlert)
                         .accessibility_label(format!("Filter {title} by warnings"))
+                        .tooltip(if filter_warnings {
+                            "Stop filtering by warnings"
+                        } else {
+                            "Filter to mods with warnings"
+                        })
                         .selected(filter_warnings)
                         .small()
                         .ghost()
@@ -1027,6 +1195,11 @@ impl Workspace {
                         })
                         .icon(IconName::CircleAlert)
                         .accessibility_label(format!("Filter {title} by errors"))
+                        .tooltip(if filter_errors {
+                            "Stop filtering by errors"
+                        } else {
+                            "Filter to mods with errors"
+                        })
                         .selected(filter_errors)
                         .small()
                         .ghost()
@@ -1040,12 +1213,15 @@ impl Workspace {
                     .min_h_0()
                     .min_w_0()
                     .flex_1()
+                    .relative()
                     .border_1()
-                    .border_color(cx.theme().border)
+                    .border_color(cx.theme().transparent)
                     .track_focus(&focus_handle)
                     .focus(move |style| style.border_color(focus_color))
                     .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                        if event.is_held || event.keystroke.modifiers.modified() {
+                        let modifiers = event.keystroke.modifiers;
+                        let reorder = modifiers == Modifiers::alt();
+                        if event.is_held || (modifiers.modified() && !reorder) {
                             return;
                         }
                         let direction = match event.keystroke.key.as_str() {
@@ -1054,12 +1230,39 @@ impl Workspace {
                             _ => return,
                         };
                         cx.stop_propagation();
-                        this.navigate_selection(side, direction, window, cx);
+                        if reorder {
+                            this.reorder_selection(side, direction, cx);
+                        } else {
+                            this.navigate_selection(side, direction, window, cx);
+                        }
                     }))
-                    .on_drop(cx.listener(move |this, drag: &ModDrag, _, cx| {
-                        this.drop_mod(drag, side, cx)
-                    }))
-                    .when(visible_len == 0, |element| {
+                    .when(can_edit, |element| {
+                        element
+                            .drag_over::<ModDrag>(move |style, drag, _, cx| {
+                                if drag.side == side {
+                                    style
+                                } else {
+                                    style.border_color(focus_color).bg(cx.theme().accent)
+                                }
+                            })
+                            .on_drop(cx.listener(move |this, drag: &ModDrag, _, cx| {
+                                this.drop_mod(drag, side, None, cx)
+                            }))
+                    })
+                    .when(show_loading, |element| {
+                        element.child(v_flex().children((0..4).map(|_| {
+                            v_flex()
+                                .h_10()
+                                .justify_center()
+                                .gap_1()
+                                .px_3()
+                                .border_b_1()
+                                .border_color(cx.theme().border)
+                                .child(Skeleton::new().w_32().h_3())
+                                .child(Skeleton::new().w_20().h_2())
+                        })))
+                    })
+                    .when(!show_loading && visible_len == 0, |element| {
                         element.child(
                             v_flex()
                                 .size_full()
@@ -1099,16 +1302,31 @@ impl Workspace {
                                 ),
                         )
                     })
-                    .when(visible_len > 0, |element| element.child(virtual_list)),
+                    .when(visible_len > 0, |element| {
+                        element.child(virtual_list).child(
+                            Scrollbar::vertical(&list.scroll)
+                                .id(match side {
+                                    ListSide::Inactive => "workspace-inactive-scrollbar",
+                                    ListSide::Active => "workspace-active-scrollbar",
+                                })
+                                .mode(ScrollbarMode::Always),
+                        )
+                    }),
             )
     }
 }
 #[derive(Clone)]
 struct ModDrag {
     side: ListSide,
-    package_id: String,
+    package_id: SharedString,
     name: SharedString,
     occurrence: usize,
+}
+
+impl ModDrag {
+    fn index_in(&self, ids: &[String]) -> Option<usize> {
+        package_index(ids, &self.package_id, self.occurrence)
+    }
 }
 
 impl Render for ModDrag {
@@ -1125,42 +1343,83 @@ impl Render for ModDrag {
     }
 }
 
-fn move_between_lists(
+fn package_index(ids: &[String], package_id: &str, occurrence: usize) -> Option<usize> {
+    let normalized = normalized_package_id(package_id);
+    ids.iter()
+        .enumerate()
+        .filter(|(_, id)| has_normalized_id(id, &normalized))
+        .nth(occurrence)
+        .filter(|(_, id)| id.as_str() == package_id)
+        .map(|(index, _)| index)
+}
+
+fn has_normalized_id(id: &str, normalized: &str) -> bool {
+    if !id.is_ascii() {
+        return normalized_package_id(id) == normalized;
+    }
+    let (base, suffix) = id.split_at(id.len().saturating_sub("_steam".len()));
+    let id = if suffix.eq_ignore_ascii_case("_steam") {
+        base
+    } else {
+        id
+    };
+    id.eq_ignore_ascii_case(normalized)
+}
+
+fn transfer_mod(
     active: &mut Vec<String>,
     inactive: &mut Vec<String>,
-    source: ListSide,
-    package_id: &str,
-    occurrence: usize,
+    side: ListSide,
+    index: usize,
 ) -> bool {
-    let ids = match source {
-        ListSide::Active => &*active,
-        ListSide::Inactive => &*inactive,
+    let (source, target) = match side {
+        ListSide::Active => (active, inactive),
+        ListSide::Inactive => (inactive, active),
     };
-    let normalized_id = normalized_package_id(package_id);
-    let Some(index) = ids
-        .iter()
-        .enumerate()
-        .filter(|(_, id)| normalized_package_id(id) == normalized_id)
-        .nth(occurrence)
-        .map(|(index, _)| index)
-    else {
+    let Some(package_id) = source.get(index) else {
         return false;
     };
-    if ids[index] != package_id {
+    if side == ListSide::Active && has_normalized_id(package_id, CORE_PACKAGE_ID) {
         return false;
     }
-    if source == ListSide::Active && normalized_id == CORE_PACKAGE_ID {
-        return false;
-    }
-    let package_id = match source {
-        ListSide::Active => active.remove(index),
-        ListSide::Inactive => inactive.remove(index),
-    };
-    match source {
-        ListSide::Active => inactive.push(package_id),
-        ListSide::Inactive => active.push(package_id),
-    }
+    target.push(source.remove(index));
     true
+}
+
+fn reorder_destination(
+    ids: &[String],
+    side: ListSide,
+    source: usize,
+    insertion: usize,
+) -> Option<usize> {
+    if insertion > ids.len() {
+        return None;
+    }
+    let destination = insertion - usize::from(source < insertion);
+    if source == destination
+        || (side == ListSide::Active
+            && ids[source.min(destination)..=source.max(destination)]
+                .iter()
+                .any(|id| has_normalized_id(id, CORE_PACKAGE_ID)))
+    {
+        return None;
+    }
+    Some(destination)
+}
+
+fn move_within_list(
+    ids: &mut [String],
+    side: ListSide,
+    source: usize,
+    insertion: usize,
+) -> Option<usize> {
+    let destination = reorder_destination(ids, side, source, insertion)?;
+    if source < destination {
+        ids[source..=destination].rotate_left(1);
+    } else {
+        ids[destination..=source].rotate_right(1);
+    }
+    Some(destination)
 }
 
 impl Render for Workspace {
@@ -1185,6 +1444,112 @@ impl Render for Workspace {
     }
 }
 
+fn mod_context_menu(
+    menu: PopupMenu,
+    workspace: &Entity<Workspace>,
+    row: &ModDrag,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let view = workspace.read(cx);
+    let normalized = normalized_package_id(&row.package_id);
+    let can_move =
+        view.can_edit_lists() && !(row.side == ListSide::Active && normalized == CORE_PACKAGE_ID);
+    let installed = view
+        .mod_indices
+        .get(&normalized)
+        .map(|index| &view.mods[*index]);
+    let removable = installed.filter(|entry| {
+        matches!(entry.source.as_str(), "local" | "workshop")
+            && official_content_icon(&normalized).is_none()
+    });
+    let workshop_url = removable
+        .filter(|entry| entry.source == "workshop")
+        .and_then(|entry| entry.published_file_id.as_deref())
+        .and_then(workshop_page_urls)
+        .map(|(_, steam)| steam);
+    let editable = view.editing_enabled;
+    let row = row.clone();
+    let weak = workspace.downgrade();
+    let mut menu = menu.item(
+        PopupMenuItem::new(match row.side {
+            ListSide::Inactive => "Activate",
+            ListSide::Active => "Deactivate",
+        })
+        .disabled(!can_move)
+        .on_click({
+            let weak = weak.clone();
+            move |_, _, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    if let Some(index) = row.index_in(view.list_ids(row.side)) {
+                        view.move_mod(row.side, index, cx);
+                    }
+                });
+            }
+        }),
+    );
+    if let Some(entry) = removable {
+        if workshop_url.is_some() {
+            let path = entry.path.clone();
+            let weak = weak.clone();
+            menu = menu.item(
+                PopupMenuItem::new("Check for updates")
+                    .disabled(!editable)
+                    .on_click(move |_, _, cx| {
+                        let _ = weak.update(cx, |_, cx| {
+                            cx.emit(WorkspaceEvent::CheckModUpdate(path.clone()))
+                        });
+                    }),
+            );
+        }
+        let path = entry.path.clone();
+        menu = menu
+            .separator()
+            .submenu("Remove", window, cx, move |mut menu, _, _| {
+                if let Some(url) = &workshop_url {
+                    let url = url.clone();
+                    let weak = weak.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Unsubscribe in Steam…")
+                            .disabled(!editable)
+                            .on_click(move |_, _, cx| {
+                                let _ = weak.update(cx, |_, cx| {
+                                    cx.emit(WorkspaceEvent::Unsubscribe(url.clone()))
+                                });
+                            }),
+                    );
+                }
+                let actions = [
+                    ("Delete files…", None),
+                    (
+                        "Unsubscribe in Steam and delete files…",
+                        workshop_url.clone(),
+                    ),
+                ];
+                let count = if workshop_url.is_some() { 2 } else { 1 };
+                for (label, unsubscribe_url) in actions.into_iter().take(count) {
+                    let path = path.clone();
+                    let weak = weak.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .disabled(!editable)
+                            .danger()
+                            .on_click(move |_, _, cx| {
+                                let _ = weak.update(cx, |_, cx| {
+                                    cx.emit(WorkspaceEvent::DeleteMod {
+                                        path: path.clone(),
+                                        unsubscribe_url: unsubscribe_url.clone(),
+                                    })
+                                });
+                            }),
+                    );
+                }
+                menu
+            });
+    }
+    menu
+}
+
 #[derive(Clone, Copy)]
 enum FilterKind {
     Dim,
@@ -1193,41 +1558,34 @@ enum FilterKind {
 }
 
 struct RowData {
-    package_id: String,
+    package_id: SharedString,
     identity: String,
     occurrence: usize,
     visible_index: usize,
     index: usize,
-    name: String,
+    name: SharedString,
     matches: bool,
     selected: bool,
     can_move: bool,
-    can_move_up: bool,
-    can_move_down: bool,
-    move_up_index: Option<usize>,
-    move_down_index: Option<usize>,
-    has_errors: bool,
-    has_warnings: bool,
-    outdated: bool,
-    issues: String,
+    official_icon: Option<AssetIconName>,
+    errors: Option<SharedString>,
+    warnings: Option<SharedString>,
+    update: Option<SharedString>,
 }
 fn render_mod_row(
     workspace: &Entity<Workspace>,
     side: ListSide,
     row: RowData,
+    can_edit: bool,
     cx: &mut App,
 ) -> AnyElement {
     let visible_index = row.visible_index;
     let package_id = row.package_id.clone();
     let select_workspace = workspace.clone();
     let row_name = row.name.clone();
-    let issue_text = row.issues.clone();
     let selected = row.selected;
     let can_move = row.can_move;
-    let can_move_up = row.can_move_up;
-    let can_move_down = row.can_move_down;
-    let move_up_index = row.move_up_index;
-    let move_down_index = row.move_down_index;
+    let menu_workspace = workspace.clone();
     let identity = format!(
         "{}-{}",
         if side == ListSide::Active {
@@ -1240,38 +1598,55 @@ fn render_mod_row(
     let drag = ModDrag {
         side,
         package_id: row.package_id.clone(),
-        name: row.name.as_str().into(),
+        name: row.name.clone(),
         occurrence: row.occurrence,
     };
-    let name_color = if row.has_errors {
+    let drop_color = cx.theme().primary;
+    let name_color = if row.errors.is_some() {
         cx.theme().danger
-    } else if row.has_warnings {
+    } else if row.warnings.is_some() {
         cx.theme().warning
     } else {
         cx.theme().foreground
     };
-    let mut row_element = h_flex()
+    let mut accessibility_label = format!("Show details for {row_name}");
+    for (prefix, detail) in [
+        ("Errors: ", row.errors.as_ref()),
+        ("Warnings: ", row.warnings.as_ref()),
+        ("", row.update.as_ref()),
+    ] {
+        if let Some(detail) = detail {
+            accessibility_label.push_str(". ");
+            accessibility_label.push_str(prefix);
+            accessibility_label.push_str(detail);
+        }
+    }
+    h_flex()
         .id(format!("workspace-row-{identity}"))
         .w_full()
+        .h(rems(2.))
+        .relative()
         .min_w_0()
-        .gap_1()
+        .pr(Scrollbar::width())
         .border_b_1()
         .border_color(cx.theme().border)
+        .when(can_move, |row| {
+            row.on_drag(drag.clone(), |data, _, _, cx| cx.new(|_| data.clone()))
+        })
         .child(
             Button::new(format!("select-mod-{identity}"))
                 .w_full()
+                .h_full()
                 .min_w_0()
                 .flex_1()
                 .justify_start()
+                .ghost()
+                .rounded(ButtonRounded::None)
                 .selected(selected)
-                .accessibility_label(if issue_text.is_empty() {
-                    format!("Show details for {}", row_name)
-                } else {
-                    format!("Show details for {}. {}", row_name, issue_text)
-                })
-                .on_click(move |_, _, cx| {
+                .accessibility_label(accessibility_label)
+                .on_click(move |_, window, cx| {
                     select_workspace.update(cx, |this, cx| {
-                        this.select_list_mod(side, visible_index, &package_id, cx);
+                        this.select_list_mod(side, visible_index, &package_id, window, cx);
                     });
                 })
                 .child(
@@ -1280,6 +1655,9 @@ fn render_mod_row(
                         .w_full()
                         .gap_2()
                         .opacity(if row.matches { 1. } else { 0.5 })
+                        .when_some(row.official_icon, |element, icon| {
+                            element.child(Icon::new(icon).xsmall().text_color(name_color))
+                        })
                         .child(
                             div()
                                 .min_w_0()
@@ -1288,86 +1666,89 @@ fn render_mod_row(
                                 .text_color(name_color)
                                 .child(row_name),
                         )
-                        .when(row.has_errors, |element| {
-                            element.child(div().text_color(cx.theme().danger).child("!"))
+                        .when_some(row.errors, |element, detail| {
+                            element.child(row_status_icon(
+                                "mod-errors",
+                                AssetIconName::CircleAlert,
+                                cx.theme().danger,
+                                detail,
+                            ))
                         })
-                        .when(row.has_warnings, |element| {
-                            element.child(div().text_color(cx.theme().warning).child("△"))
+                        .when_some(row.warnings, |element, detail| {
+                            element.child(row_status_icon(
+                                "mod-warnings",
+                                AssetIconName::TriangleAlert,
+                                cx.theme().warning,
+                                detail,
+                            ))
                         })
-                        .when(row.outdated, |element| {
-                            element.child(
-                                div()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Update"),
-                            )
+                        .when_some(row.update, |element, detail| {
+                            element.child(row_status_icon(
+                                "mod-workshop-update",
+                                AssetIconName::Download,
+                                cx.theme().muted_foreground,
+                                detail,
+                            ))
                         }),
                 ),
         )
-        .when(can_move, |element| {
-            element.on_drag(drag, |data, _, _, cx| cx.new(|_| data.clone()))
-        });
+        .when(can_edit, |element| {
+            element
+                .child(row_drop_zone(workspace, side, row.index, false, drop_color))
+                .child(row_drop_zone(workspace, side, row.index, true, drop_color))
+        })
+        .context_menu(move |menu, window, cx| {
+            mod_context_menu(menu, &menu_workspace, &drag, window, cx)
+        })
+        .into_any_element()
+}
 
-    row_element = row_element.child(
-        Button::new(format!("move-up-{identity}"))
-            .icon(IconName::ArrowUp)
-            .accessibility_label(format!("Move {} up", row.name))
-            .small()
-            .ghost()
-            .disabled(!can_move_up)
-            .on_click({
-                let workspace = workspace.clone();
-                move |_, _, cx| {
-                    if let Some(target_index) = move_up_index {
-                        workspace.update(cx, |this, cx| {
-                            this.reorder_mod(side, row.index, target_index, cx);
-                        });
-                    }
-                }
-            }),
-    );
-    row_element = row_element.child(
-        Button::new(format!("move-down-{identity}"))
-            .icon(IconName::ArrowDown)
-            .accessibility_label(format!("Move {} down", row.name))
-            .small()
-            .ghost()
-            .disabled(!can_move_down)
-            .on_click({
-                let workspace = workspace.clone();
-                move |_, _, cx| {
-                    if let Some(target_index) = move_down_index {
-                        workspace.update(cx, |this, cx| {
-                            this.reorder_mod(side, row.index, target_index, cx);
-                        });
-                    }
-                }
-            }),
-    );
-    row_element = row_element.child(
-        Button::new(format!("transfer-{identity}"))
-            .icon(if side == ListSide::Inactive {
-                IconName::ArrowRight
+fn row_drop_zone(
+    workspace: &Entity<Workspace>,
+    side: ListSide,
+    row_index: usize,
+    after: bool,
+    color: Hsla,
+) -> impl IntoElement {
+    let insertion = row_index + usize::from(after);
+    let target = workspace.clone();
+    let workspace = workspace.clone();
+    div()
+        .absolute()
+        .left_0()
+        .right(Scrollbar::width())
+        .h(relative(0.5))
+        .map(|element| {
+            if after {
+                element.bottom_0()
             } else {
-                IconName::ArrowLeft
-            })
-            .accessibility_label(if side == ListSide::Inactive {
-                format!("Activate {}", row.name)
+                element.top_0()
+            }
+        })
+        .drag_over::<ModDrag>(move |style, drag, _, cx| {
+            if drag.side != side {
+                return style;
+            }
+            let workspace = workspace.read(cx);
+            let ids = workspace.list_ids(side);
+            if !drag
+                .index_in(ids)
+                .is_some_and(|index| reorder_destination(ids, side, index, insertion).is_some())
+            {
+                return style;
+            }
+            let style = style.border_color(color);
+            if after {
+                style.border_b_2()
             } else {
-                format!("Deactivate {}", row.name)
-            })
-            .small()
-            .ghost()
-            .disabled(!can_move)
-            .on_click({
-                let workspace = workspace.clone();
-                move |_, _, cx| {
-                    workspace.update(cx, |this, cx| {
-                        this.move_mod(side, row.index, cx);
-                    });
-                }
-            }),
-    );
-    row_element.into_any_element()
+                style.border_t_2()
+            }
+        })
+        .on_drop(move |drag: &ModDrag, _, cx| {
+            target.update(cx, |workspace, cx| {
+                workspace.drop_mod(drag, side, Some(insertion), cx);
+            });
+        })
 }
 
 fn build_visible(
@@ -1641,27 +2022,65 @@ fn render_diagnostics(diagnostics: &ModDiagnostics, cx: &App) -> Div {
         .children(issue_rows)
 }
 
-fn format_issue_list(diagnostics: &ModDiagnostics) -> String {
-    diagnostics
-        .errors
-        .iter()
-        .map(|issue| format!("{}: {}", issue.title, issue.details.join(", ")))
-        .chain(
-            diagnostics
-                .warnings
-                .iter()
-                .map(|issue| format!("{}: {}", issue.title, issue.details.join(", "))),
-        )
-        .collect::<Vec<_>>()
-        .join(". ")
+fn official_content_icon(package_id: &str) -> Option<AssetIconName> {
+    Some(match package_id {
+        CORE_PACKAGE_ID => AssetIconName::Gamepad2,
+        "ludeon.rimworld.royalty" => AssetIconName::Crown,
+        "ludeon.rimworld.ideology" => AssetIconName::BookOpen,
+        "ludeon.rimworld.biotech" => AssetIconName::Dna,
+        "ludeon.rimworld.anomaly" => AssetIconName::Ghost,
+        "ludeon.rimworld.odyssey" => AssetIconName::Rocket,
+        _ => return None,
+    })
 }
 
-fn normalized_package_id(package_id: &str) -> String {
-    let lowercase = package_id.to_lowercase();
-    lowercase
-        .strip_suffix("_steam")
-        .unwrap_or(&lowercase)
-        .to_string()
+fn row_status_icon(
+    id: &'static str,
+    icon: AssetIconName,
+    color: Hsla,
+    detail: SharedString,
+) -> impl IntoElement {
+    h_flex()
+        .id(id)
+        .flex_shrink_0()
+        .child(Icon::new(icon).xsmall().text_color(color))
+        .tooltip(move |window, cx| {
+            Tooltip::new(detail.clone())
+                .max_w(rems(20.))
+                .whitespace_normal()
+                .build(window, cx)
+        })
+}
+
+fn format_issue_list(issues: &[Diagnostic]) -> Option<SharedString> {
+    if issues.is_empty() {
+        return None;
+    }
+
+    let mut text = String::new();
+    for (index, issue) in issues.iter().enumerate() {
+        if index > 0 {
+            text.push_str(". ");
+        }
+        text.push_str(issue.title);
+        for (index, detail) in issue.details.iter().enumerate() {
+            text.push_str(if index == 0 { ": " } else { ", " });
+            text.push_str(detail);
+        }
+    }
+    Some(text.into())
+}
+
+fn workshop_update_details(timestamp: u64) -> SharedString {
+    let updated = i64::try_from(timestamp)
+        .ok()
+        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0));
+    match updated {
+        Some(updated) => {
+            format!("Steam update available. Latest Workshop update: {updated}").into()
+        }
+        None => "Steam update available. Latest Workshop update time is unavailable.".into(),
+    }
 }
 
 fn normalized_game_version(version: &str) -> String {
@@ -1690,28 +2109,36 @@ fn workshop_page_urls(published_file_id: &str) -> Option<(String, String)> {
         format!("steam://url/CommunityFilePage/{id}"),
     ))
 }
-fn detail_row(label: &'static str, value: String) -> impl IntoElement {
+fn detail_row(label: &'static str, value: impl Into<SharedString>) -> impl IntoElement {
+    let value: SharedString = value.into();
     h_flex()
         .min_w_0()
         .gap_2()
         .child(div().text_sm().font_semibold().child(label))
-        .child(div().min_w_0().flex_1().text_sm().child(value))
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .text_sm()
+                .whitespace_normal()
+                .child(value),
+        )
 }
 #[cfg(test)]
 mod tests {
-    use super::{ListSide, move_between_lists};
+    use super::{ListSide, move_within_list, package_index, transfer_mod};
 
     #[test]
     fn filtered_row_transfer_uses_its_full_list_identity() {
         let mut active = Vec::new();
         let mut inactive = vec!["hidden.mod".to_string(), "visible.mod".to_string()];
 
-        assert!(move_between_lists(
+        let index = package_index(&inactive, "visible.mod", 0).unwrap();
+        assert!(transfer_mod(
             &mut active,
             &mut inactive,
             ListSide::Inactive,
-            "visible.mod",
-            0,
+            index,
         ));
         assert_eq!(active, vec!["visible.mod".to_string()]);
         assert_eq!(inactive, vec!["hidden.mod".to_string()]);
@@ -1722,14 +2149,48 @@ mod tests {
         let mut active = vec!["Example.Mod".to_string(), "example.mod_steam".to_string()];
         let mut inactive = Vec::new();
 
-        assert!(move_between_lists(
+        let index = package_index(&active, "example.mod_steam", 1).unwrap();
+        assert!(transfer_mod(
             &mut active,
             &mut inactive,
             ListSide::Active,
-            "example.mod_steam",
-            1,
+            index,
         ));
         assert_eq!(active, vec!["Example.Mod".to_string()]);
         assert_eq!(inactive, vec!["example.mod_steam".to_string()]);
+    }
+
+    #[test]
+    fn filtered_drop_inserts_without_swapping_or_reordering_hidden_rows() {
+        let mut ids = ["first", "hidden-a", "hidden-b", "last", "tail"].map(str::to_owned);
+
+        assert_eq!(move_within_list(&mut ids, ListSide::Active, 0, 4), Some(3));
+        assert_eq!(ids, ["hidden-a", "hidden-b", "last", "first", "tail"]);
+        assert_eq!(move_within_list(&mut ids, ListSide::Active, 4, 1), Some(1));
+        assert_eq!(ids, ["hidden-a", "tail", "hidden-b", "last", "first"]);
+    }
+
+    #[test]
+    fn active_core_cannot_be_reordered_or_crossed_when_hidden() {
+        let mut ids = ["first", "Ludeon.RimWorld_STEAM", "last"].map(str::to_owned);
+
+        assert_eq!(move_within_list(&mut ids, ListSide::Active, 0, 3), None);
+        assert_eq!(move_within_list(&mut ids, ListSide::Active, 1, 0), None);
+        assert_eq!(ids, ["first", "Ludeon.RimWorld_STEAM", "last"]);
+    }
+
+    #[test]
+    fn dropping_on_an_adjacent_edge_without_changing_order_is_a_no_op() {
+        let mut ids = ["first", "second"].map(str::to_owned);
+
+        assert_eq!(move_within_list(&mut ids, ListSide::Inactive, 0, 1), None);
+        assert_eq!(ids, ["first", "second"]);
+    }
+
+    #[test]
+    fn an_occurrence_must_still_match_its_exact_package_id() {
+        let ids = ["example.mod_steam", "Example.Mod"].map(str::to_owned);
+
+        assert_eq!(package_index(&ids, "example.mod_steam", 1), None);
     }
 }

@@ -107,16 +107,10 @@ impl Workshop {
         self.selected.clear();
     }
 
-    pub(super) fn check_label(&self) -> SharedString {
-        if self.checking {
-            return "Checking Workshop…".into();
-        }
-        match &self.result {
-            Some(result) if !result.outdated_mods.is_empty() => {
-                format!("Workshop updates ({})", result.outdated_mods.len()).into()
-            }
-            _ => "Check Workshop updates".into(),
-        }
+    pub(super) fn available_update_count(&self) -> usize {
+        self.result
+            .as_ref()
+            .map_or(0, |result| result.outdated_mods.len())
     }
 
     fn filter(&mut self, search: &str) {
@@ -160,12 +154,7 @@ fn describe_updates(result: &WorkshopUpdateCheckResult) -> String {
 
 impl Shell {
     pub(super) fn open_or_check_updates(&mut self, cx: &mut Context<Self>) {
-        if self
-            .workshop
-            .result
-            .as_ref()
-            .is_some_and(|result| !result.outdated_mods.is_empty())
-        {
+        if self.workshop.available_update_count() > 0 {
             self.set_page(Page::Workshop, cx);
         } else {
             self.check_updates(true, cx);
@@ -224,6 +213,45 @@ impl Shell {
                         }
                     }
                 }
+            },
+            cx,
+        ));
+    }
+
+    pub(super) fn check_mod_update(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.list_busy() || self.workshop.dispatching {
+            return;
+        }
+        if self.workshop.checking {
+            self.set_status(
+                "A Workshop update check is already running. Try again when it finishes.",
+                cx,
+            );
+            return;
+        }
+        let Some(entry) = self
+            .workspace
+            .read(cx)
+            .installed_at(path)
+            .filter(|entry| entry.source == "workshop")
+            .cloned()
+        else {
+            return;
+        };
+        let name = entry.name.clone();
+        let workshop_path = self.paths.workshop_path.clone();
+        self.workshop.checking = true;
+        self.set_status(format!("Checking {name} for updates…"), cx);
+        self.workshop.check_task = Some(self.network(
+            async move { steam::check_workshop_mod(&workshop_path, &entry).await },
+            move |this, result, cx| {
+                this.workshop.checking = false;
+                let status = match result {
+                    Ok(Some(_)) => format!("A Workshop update is available for {name}."),
+                    Ok(None) => format!("{name} is up to date."),
+                    Err(error) => format!("Could not check {name}: {error}"),
+                };
+                this.set_status(status, cx);
             },
             cx,
         ));
@@ -302,14 +330,32 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let (opened, count) = job.await;
             let _ = this.update(cx, |this, cx| {
-                this.workshop.dispatching = false;
-                this.set_status(if opened == 0 {
-                    "Could not open Steam. Start the Steam client and try again.".into()
-                } else {
-                    format!("Sent {opened} of {count} Workshop requests to Steam. Keep Steam running and signed in.")
-                }, cx);
+                this.finish_workshop_dispatch(opened, count, cx)
             });
-        }).detach();
+        })
+        .detach();
+    }
+
+    pub(super) fn finish_workshop_dispatch(
+        &mut self,
+        opened: usize,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.workshop.dispatching = false;
+        if opened == count && self.page == Page::Workshop {
+            self.set_page(Page::Mods, cx);
+        }
+        let status = if opened == count {
+            format!("Sent {count} Workshop requests to Steam. Keep Steam running and signed in.")
+        } else if opened == 0 {
+            "Could not open Steam. Start the Steam client and try again.".into()
+        } else {
+            format!(
+                "Sent {opened} of {count} Workshop requests to Steam. Check that Steam is running and try again."
+            )
+        };
+        self.set_status(status, cx);
     }
 
     fn render_update_row(&self, ix: usize, cx: &mut Context<Self>) -> Div {

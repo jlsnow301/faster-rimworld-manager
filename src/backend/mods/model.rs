@@ -1,5 +1,13 @@
 use serde::Serialize;
 
+pub(crate) fn normalized_package_id(package_id: &str) -> String {
+    let lowercase = package_id.to_lowercase();
+    lowercase
+        .strip_suffix("_steam")
+        .unwrap_or(&lowercase)
+        .to_string()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct InstalledMod {
